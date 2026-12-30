@@ -171,8 +171,8 @@ alter table public.customers
   add column if not exists settlement_amount numeric(12,2) check (settlement_amount > 0),
   add column if not exists settlement_on     date;
 alter table public.customers drop constraint if exists customers_opening_ok;
-alter table public.customers add constraint customers_opening_ok
-  check (opening_balance > 0 and opening_balance <= term_months * monthly_amount);
+alter table public.customers add constraint customers_opening_ok check (opening_balance >= 0);
+alter table public.customers add column if not exists balance_on date; -- last matched with the finance company
 -- a payment may be for a penalty only
 alter table public.payments drop constraint if exists payments_amount_check;
 alter table public.payments add constraint payments_amount_check check (amount >= 0 and amount + late_fee > 0);
@@ -190,6 +190,32 @@ create table if not exists public.charges (
   created_at  timestamptz not null default now()
 );
 create index if not exists charges_customer_idx on public.charges (customer_id);
+
+-- every time a balance is matched with the finance company, the old and new figures are kept
+create table if not exists public.balance_log (
+  id          bigint generated always as identity primary key,
+  customer_id uuid not null references public.customers(id) on delete restrict,
+  old_balance numeric(12,2) not null,
+  new_balance numeric(12,2) not null,
+  staff_email text,
+  created_at  timestamptz not null default now()
+);
+
+create or replace function public.set_balance(p_customer uuid, p_balance numeric) returns void
+language plpgsql security definer set search_path = '' as $$
+declare c public.customers; paid numeric;
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  if p_balance is null or p_balance < 0 then raise exception 'bad_balance'; end if;
+  select * into c from public.customers where id = p_customer for update;
+  if not found or c.loan_status <> 'Active' then raise exception 'loan_closed'; end if;
+  paid := coalesce((select sum(amount) from public.payments where customer_id = c.id and status = 'Paid'), 0);
+  insert into public.balance_log (customer_id, old_balance, new_balance, staff_email)
+  values (c.id, coalesce(c.opening_balance, (c.term_months - c.paid_before) * c.monthly_amount) - paid, p_balance,
+          (select email from public.profiles where id = auth.uid()));
+  update public.customers set opening_balance = p_balance + paid,
+         balance_on = (now() at time zone 'Asia/Colombo')::date where id = c.id;
+end $$;
 
 create or replace function public.passbook_penalty(p_customer uuid) returns numeric
 language sql stable security definer set search_path = '' as $$
@@ -227,6 +253,63 @@ begin
          settlement_on = case when p_amount is not null then (now() at time zone 'Asia/Colombo')::date end
    where id = p_customer and loan_status = 'Active';
   if not found then raise exception 'loan_closed'; end if;
+end $$;
+
+-- ---------- Loans brought in from WorkHub24, waiting for their details ----------
+
+-- The finance number arrives weeks after the phone is given, so it may be empty at first.
+alter table public.customers alter column account_number drop not null;
+
+create table if not exists public.waiting_loans (
+  id              uuid primary key default gen_random_uuid(),
+  finance_company text not null default 'Fintrex' check (finance_company in ('Fintrex','LesiPay')),
+  ref_no          text unique,
+  name            text not null,
+  nic             text not null,
+  phone           text,
+  device_model    text,
+  imei            text,
+  finance_amount  numeric(12,2),
+  down_payment    numeric(12,2),
+  app_status      text,
+  applied_on      date,
+  removed         boolean not null default false,
+  created_at      timestamptz not null default now()
+);
+alter table public.customers add column if not exists waiting_id uuid unique references public.waiting_loans(id);
+
+create or replace view public.waiting_list with (security_invoker = true) as
+select w.* from public.waiting_loans w
+ where not w.removed and not exists (select 1 from public.customers c where c.waiting_id = w.id or c.imei = w.imei);
+
+-- Takes the rows of a WorkHub24 export. Doing it again only refreshes the status and missing details.
+create or replace function public.import_waiting(p_rows jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare a int; b int;
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  if jsonb_array_length(p_rows) > 5000 then raise exception 'too_many'; end if;
+  with x as (
+    insert into public.waiting_loans as w (finance_company, ref_no, name, nic, phone, device_model, imei, finance_amount, down_payment, app_status, applied_on)
+    select 'Fintrex', r.ref_no, r.name, r.nic, r.phone, r.device_model, r.imei, r.finance_amount, r.down_payment, r.app_status, r.applied_on
+      from jsonb_to_recordset(p_rows) as r(ref_no text, name text, nic text, phone text, device_model text, imei text,
+                                           finance_amount numeric, down_payment numeric, app_status text, applied_on date)
+     where coalesce(r.ref_no, '') <> '' and coalesce(r.name, '') <> '' and r.nic ~ '^([0-9]{9}[VX]|[0-9]{12})$'
+    on conflict (ref_no) do update set app_status = excluded.app_status,
+       phone = coalesce(excluded.phone, w.phone), finance_amount = coalesce(excluded.finance_amount, w.finance_amount),
+       down_payment = coalesce(excluded.down_payment, w.down_payment), device_model = coalesce(excluded.device_model, w.device_model)
+    returning (xmax = 0) as fresh)
+  select count(*) filter (where fresh), count(*) filter (where not fresh) into a, b from x;
+  return jsonb_build_object('added', a, 'updated', b);
+end $$;
+
+create or replace function public.set_account(p_customer uuid, p_account text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  if btrim(coalesce(p_account, '')) = '' then raise exception 'account_required'; end if;
+  update public.customers set account_number = btrim(p_account) where id = p_customer and account_number is null;
+  if not found then raise exception 'account_exists'; end if;
 end $$;
 
 -- Staff email and date are set here, not trusted from the phone. Staff choose the
@@ -341,7 +424,7 @@ begin
   end if;
   update public.customers set loan_status = 'Settled', closed_at = now(),
          closed_by = (select email from public.profiles where id = auth.uid())
-   where id = p_customer and loan_status = 'Active';
+   where id = p_customer;
 end $$;
 
 -- After an admin reopens a loan it no longer closes by itself.
@@ -387,7 +470,8 @@ begin
     'term_months', c.term_months,
     'first_due', c.first_due,
     'device_model', c.device_model,
-    'months_paid', least(c.term_months, floor(paid / c.monthly_amount)),
+    'months_paid', greatest(0, least(c.term_months, floor(paid / c.monthly_amount))),
+    'balance_on', c.balance_on,
     'remaining', greatest(0, c.term_months * c.monthly_amount - paid),
     'penalty', greatest(0, public.passbook_penalty(c.id)),
     'settlement_amount', c.settlement_amount,
@@ -414,16 +498,17 @@ select c.id, c.qr_token, c.name, c.nic, c.phone, c.finance_company, c.account_nu
        exists (select 1 from public.payments p
                 where p.customer_id = c.id and p.status = 'Pending') as has_pending,
        c.term_months, c.paid_before, c.loan_status, c.closed_at, c.closed_by,
-       least(c.term_months, floor(t.paid / c.monthly_amount)) as months_paid,
+       greatest(0, least(c.term_months, floor(t.paid / c.monthly_amount))) as months_paid,
        greatest(0, c.term_months * c.monthly_amount - t.paid) as remaining,
        c.branch_name, c.first_due, c.device_model, c.finance_amount, c.down_payment, c.service_charge,
        case when c.loan_status = 'Active' then greatest(0, (
          select count(*) from generate_series(0, c.term_months - 1) g
           where (c.first_due + make_interval(months => g))::date < (now() at time zone 'Asia/Colombo')::date)
-         - floor(t.paid / c.monthly_amount)) else 0 end as overdue,
+         - greatest(0, floor(t.paid / c.monthly_amount))) else 0 end as overdue,
        c.imei, c.opening_balance, c.settlement_amount, c.settlement_on,
        greatest(0, coalesce((select sum(h.amount) from public.charges h where h.customer_id = c.id and not h.voided), 0)
-                 - coalesce((select sum(p.late_fee) from public.payments p where p.customer_id = c.id and p.status = 'Paid'), 0)) as penalty
+                 - coalesce((select sum(p.late_fee) from public.payments p where p.customer_id = c.id and p.status = 'Paid'), 0)) as penalty,
+       c.balance_on
   from public.customers c
   cross join lateral (select coalesce(c.term_months * c.monthly_amount - c.opening_balance, c.paid_before * c.monthly_amount) + coalesce(sum(p.amount), 0) as paid
                         from public.payments p where p.customer_id = c.id and p.status = 'Paid') t;
@@ -458,6 +543,15 @@ drop policy if exists "staff read" on public.payments;
 create policy "staff read" on public.payments for select to authenticated using (public.is_staff());
 drop policy if exists "staff add" on public.payments;
 create policy "staff add" on public.payments for insert to authenticated with check (public.is_staff());
+alter table public.waiting_loans enable row level security;
+drop policy if exists "staff read" on public.waiting_loans;
+create policy "staff read" on public.waiting_loans for select to authenticated using (public.is_staff());
+drop policy if exists "admin removes" on public.waiting_loans;
+create policy "admin removes" on public.waiting_loans for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+alter table public.balance_log enable row level security;
+drop policy if exists "admin read" on public.balance_log;
+create policy "admin read" on public.balance_log for select to authenticated using (public.is_admin());
 alter table public.charges enable row level security;
 drop policy if exists "staff read" on public.charges;
 create policy "staff read" on public.charges for select to authenticated using (public.is_staff());
@@ -472,27 +566,28 @@ create policy "admin edits" on public.branches for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
 -- No update or delete rule on payments: only complete_payment / void_payment can change one.
 
-revoke all on public.charges, public.branches, public.profiles, public.customers, public.payments,
+revoke all on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
 grant insert (name), update (active) on public.branches to authenticated;
-grant select on public.charges, public.branches, public.profiles, public.customers, public.payments,
+grant update (removed) on public.waiting_loans to authenticated;
+grant select on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
                 public.customer_list, public.payment_list to authenticated;
 grant update (full_name, role, assigned_branch, active) on public.profiles to authenticated;
 grant insert (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, term_months, paid_before, branch_name,
-  first_due, device_model, finance_amount, down_payment, service_charge, imei, opening_balance)
+  first_due, device_model, finance_amount, down_payment, service_charge, imei, opening_balance, waiting_id)
   on public.customers to authenticated;
 grant update (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, qr_token, term_months, paid_before, branch_name,
   first_due, device_model, finance_amount, down_payment, service_charge, imei, opening_balance)
   on public.customers to authenticated;
 grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee) on public.payments to authenticated;
 
-revoke all on function public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
