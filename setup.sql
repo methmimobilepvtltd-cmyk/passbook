@@ -1,0 +1,388 @@
+-- Methmi Mobile - Customer Passbook
+-- Supabase > SQL Editor > New query: paste this whole file and press Run.
+-- Use a NEW Supabase project. If the project already has tables with these
+-- names from another app, the script stops and changes nothing.
+-- Running it again later is safe: it never deletes data.
+
+begin;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['customers','payments','profiles'] loop
+    if to_regclass('public.' || t) is not null
+       and coalesce(obj_description(to_regclass('public.' || t), 'pg_class'), '') <> 'methmi-passbook' then
+      raise exception 'STOP: table "%" already exists and belongs to another app. Nothing was changed. Use a new Supabase project.', t;
+    end if;
+  end loop;
+end $$;
+
+-- ---------- Tables ----------
+
+create table if not exists public.profiles (
+  id              uuid primary key references auth.users(id) on delete cascade,
+  email           text,
+  full_name       text not null default '',
+  role            text not null default 'staff' check (role in ('admin','staff')),
+  assigned_branch text not null default '',
+  active          boolean not null default false,
+  created_at      timestamptz not null default now()
+);
+comment on table public.profiles is 'methmi-passbook';
+
+create table if not exists public.customers (
+  id               uuid primary key default gen_random_uuid(),
+  qr_token         text not null unique default replace(gen_random_uuid()::text, '-', ''),
+  name             text not null check (btrim(name) <> ''),
+  nic              text not null check (nic ~ '^([0-9]{9}[VX]|[0-9]{12})$'),
+  phone            text not null check (phone ~ '^0[0-9]{9}$'),
+  finance_company  text not null check (finance_company in ('Fintrex','LesiPay')),
+  account_number   text not null check (btrim(account_number) <> ''),
+  monthly_amount   numeric(12,2) not null check (monthly_amount > 0),
+  require_nic      boolean not null default false,
+  nic_fails        int not null default 0,
+  nic_locked_until timestamptz,
+  created_by       uuid default auth.uid(),
+  created_at       timestamptz not null default now(),
+  unique (finance_company, account_number)
+);
+comment on table public.customers is 'methmi-passbook';
+
+create table if not exists public.payments (
+  id           uuid primary key default gen_random_uuid(),
+  customer_id  uuid not null references public.customers(id) on delete restrict,
+  amount       numeric(12,2) not null check (amount > 0),
+  branch_name  text not null,
+  reference_no text,
+  staff_id     uuid,
+  staff_email  text,
+  status       text not null check (status in ('Paid','Pending','Void')),
+  paid_at      timestamptz not null default now(),
+  created_at   timestamptz not null default now(),
+  completed_by text,
+  void_by      text,
+  void_reason  text,
+  check (status <> 'Paid' or btrim(coalesce(reference_no, '')) <> '')
+);
+comment on table public.payments is 'methmi-passbook';
+
+create index if not exists payments_customer_idx on public.payments (customer_id, paid_at desc);
+create index if not exists payments_paid_at_idx  on public.payments (paid_at desc);
+-- the same reference cannot be entered twice for one customer
+create unique index if not exists payments_ref_once
+  on public.payments (customer_id, upper(btrim(reference_no)))
+  where status <> 'Void' and reference_no is not null;
+
+-- ---------- Who is staff / admin ----------
+
+create or replace function public.is_staff() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.profiles where id = auth.uid() and active);
+$$;
+
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.profiles where id = auth.uid() and active and role = 'admin');
+$$;
+
+-- Every new login starts switched OFF until an admin turns it on.
+create or replace function public.passbook_new_user() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  insert into public.profiles (id, email) values (new.id, new.email)
+  on conflict (id) do nothing;
+  return new;
+end $$;
+
+drop trigger if exists passbook_new_user on auth.users;
+create trigger passbook_new_user after insert on auth.users
+  for each row execute function public.passbook_new_user();
+
+insert into public.profiles (id, email)
+  select id, email from auth.users on conflict (id) do nothing;
+
+-- ---------- Actions ----------
+
+create or replace function public.complete_payment(p_id uuid, p_reference text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  if btrim(coalesce(p_reference, '')) = '' then raise exception 'reference_required'; end if;
+  update public.payments
+     set status = 'Paid', reference_no = btrim(p_reference), paid_at = now(),
+         completed_by = (select email from public.profiles where id = auth.uid())
+   where id = p_id and status = 'Pending';
+  if not found then raise exception 'not_pending'; end if;
+end $$;
+
+create or replace function public.void_payment(p_id uuid, p_reason text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  if btrim(coalesce(p_reason, '')) = '' then raise exception 'reason_required'; end if;
+  update public.payments
+     set status = 'Void', void_reason = btrim(p_reason),
+         void_by = (select email from public.profiles where id = auth.uid())
+   where id = p_id and status <> 'Void';
+  if not found then raise exception 'already_void'; end if;
+end $$;
+
+-- ---------- Loan length, finishing and early settlement ----------
+
+alter table public.customers
+  add column if not exists term_months int not null check (term_months in (3,6,9,12,15,18,24)),
+  add column if not exists paid_before int not null default 0,
+  add column if not exists loan_status text not null default 'Active' check (loan_status in ('Active','Completed','Settled')),
+  add column if not exists auto_close  boolean not null default true,
+  add column if not exists closed_at   timestamptz,
+  add column if not exists closed_by   text;
+alter table public.customers drop constraint if exists customers_paid_before_ok;
+alter table public.customers add constraint customers_paid_before_ok check (paid_before >= 0 and paid_before < term_months);
+alter table public.payments add column if not exists is_settlement boolean not null default false;
+
+-- ---------- Branches (the admin adds more from the Staff screen) ----------
+
+create table if not exists public.branches (
+  name       text primary key check (btrim(name) <> '' and name = btrim(name)),
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+insert into public.branches (name) values ('Mutur'), ('Periyapalam'), ('Serunuwara') on conflict do nothing;
+insert into public.branches (name)
+  select distinct btrim(assigned_branch) from public.profiles where btrim(assigned_branch) <> '' on conflict do nothing;
+alter table public.customers add column if not exists branch_name text references public.branches(name);
+
+-- Staff email and date are set here, not trusted from the phone. Staff choose the
+-- branch; if none is chosen their own branch is used.
+create or replace function public.passbook_stamp_payment() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare p public.profiles; st text;
+begin
+  if auth.uid() is null then return new; end if;
+  select * into p from public.profiles where id = auth.uid() and active;
+  if not found then raise exception 'not_staff'; end if;
+  if new.status not in ('Paid','Pending') then raise exception 'bad_status'; end if;
+  select loan_status into st from public.customers where id = new.customer_id for update;
+  if st <> 'Active' and not exists (select 1 from public.payments where id = new.id) then
+    raise exception 'loan_closed';
+  end if;
+  new.branch_name  := coalesce(nullif(btrim(new.branch_name), ''), btrim(p.assigned_branch));
+  if new.branch_name = '' then raise exception 'no_branch'; end if;
+  if not exists (select 1 from public.branches where name = new.branch_name and active) then raise exception 'bad_branch'; end if;
+  new.staff_id     := p.id;
+  new.staff_email  := p.email;
+  new.reference_no := nullif(btrim(new.reference_no), '');
+  new.created_at   := now();
+  new.completed_by := null; new.void_by := null; new.void_reason := null;
+  if p.role <> 'admin' or new.paid_at is null or new.paid_at > now() then
+    new.paid_at := now();
+  end if;
+  return new;
+end $$;
+
+drop trigger if exists passbook_stamp_payment on public.payments;
+create trigger passbook_stamp_payment before insert on public.payments
+  for each row execute function public.passbook_stamp_payment();
+
+-- Closes a loan when every instalment is paid; opens it again if one is cancelled.
+create or replace function public.passbook_check_loan(p_customer uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare c public.customers; done boolean;
+begin
+  select * into c from public.customers where id = p_customer for update;
+  if not c.auto_close then return; end if;
+  done := c.paid_before * c.monthly_amount
+        + coalesce((select sum(amount) from public.payments where customer_id = c.id and status = 'Paid'), 0)
+        >= c.term_months * c.monthly_amount;
+  if done and c.loan_status = 'Active' then
+    update public.customers set loan_status = 'Completed', closed_at = now(),
+           closed_by = (select email from public.profiles where id = auth.uid()) where id = c.id;
+  elsif not done and c.loan_status = 'Completed' then
+    update public.customers set loan_status = 'Active', closed_at = null, closed_by = null where id = c.id;
+  end if;
+end $$;
+
+create or replace function public.passbook_after_payment() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  if tg_op = 'UPDATE' and new.status = 'Void' and old.status <> 'Void' and new.is_settlement then
+    update public.customers set loan_status = 'Active', closed_at = null, closed_by = null
+     where id = new.customer_id and loan_status = 'Settled';
+  end if;
+  perform public.passbook_check_loan(new.customer_id);
+  return null;
+end $$;
+drop trigger if exists passbook_after_payment on public.payments;
+create trigger passbook_after_payment after insert or update of status on public.payments
+  for each row execute function public.passbook_after_payment();
+
+create or replace function public.passbook_after_customer() returns trigger
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform public.passbook_check_loan(new.id);
+  return null;
+end $$;
+drop trigger if exists passbook_after_customer on public.customers;
+create trigger passbook_after_customer after update of term_months, monthly_amount, paid_before on public.customers
+  for each row execute function public.passbook_after_customer();
+
+-- Early settlement: saves the settlement payment and closes the loan together.
+-- Closing without a payment (settled directly with the finance company) is admin only.
+drop function if exists public.settle_loan(uuid, uuid, numeric, text);
+create or replace function public.settle_loan(p_customer uuid, p_payment uuid, p_amount numeric, p_reference text, p_branch text default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare st text;
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  select loan_status into st from public.customers where id = p_customer for update;
+  if st is null then raise exception 'not_found'; end if;
+  if exists (select 1 from public.payments where id = p_payment and customer_id = p_customer and is_settlement) then return; end if;
+  if st <> 'Active' then raise exception 'loan_closed'; end if;
+  if exists (select 1 from public.payments where customer_id = p_customer and status = 'Pending') then
+    raise exception 'has_pending';
+  end if;
+  if coalesce(p_amount, 0) > 0 then
+    if btrim(coalesce(p_reference, '')) = '' then raise exception 'reference_required'; end if;
+    insert into public.payments (id, customer_id, amount, reference_no, status, branch_name, is_settlement)
+    values (p_payment, p_customer, p_amount, p_reference, 'Paid', coalesce(p_branch, ''), true);
+  elsif not public.is_admin() then
+    raise exception 'not_admin';
+  end if;
+  update public.customers set loan_status = 'Settled', closed_at = now(),
+         closed_by = (select email from public.profiles where id = auth.uid())
+   where id = p_customer and loan_status = 'Active';
+end $$;
+
+-- After an admin reopens a loan it no longer closes by itself.
+create or replace function public.reopen_loan(p_customer uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  update public.customers set loan_status = 'Active', auto_close = false, closed_at = null, closed_by = null
+   where id = p_customer and loan_status <> 'Active';
+end $$;
+
+-- The ONLY thing a customer (not logged in) can call. It needs the exact code
+-- from the QR and never returns the NIC, phone or full account number.
+-- Once the loan is finished the QR shows no details at all.
+create or replace function public.get_passbook(p_token text, p_nic4 text default null) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare c public.customers; paid numeric;
+begin
+  select * into c from public.customers where qr_token = p_token for update;
+  if not found then return jsonb_build_object('status', 'not_found'); end if;
+  if c.loan_status <> 'Active' then return jsonb_build_object('status', 'closed'); end if;
+
+  if c.require_nic then
+    if c.nic_locked_until > now() then return jsonb_build_object('status', 'locked'); end if;
+    if p_nic4 is null then return jsonb_build_object('status', 'nic_required'); end if;
+    if p_nic4 <> right(regexp_replace(c.nic, '[^0-9]', '', 'g'), 4) then
+      update public.customers
+         set nic_locked_until = case when c.nic_fails >= 4 then now() + interval '15 minutes' end,
+             nic_fails        = case when c.nic_fails >= 4 then 0 else c.nic_fails + 1 end
+       where id = c.id;
+      return jsonb_build_object('status', 'nic_wrong');
+    end if;
+    if c.nic_fails > 0 then update public.customers set nic_fails = 0 where id = c.id; end if;
+  end if;
+
+  paid := c.paid_before * c.monthly_amount
+        + coalesce((select sum(amount) from public.payments where customer_id = c.id and status = 'Paid'), 0);
+  return jsonb_build_object(
+    'status', 'ok',
+    'name', c.name,
+    'finance_company', c.finance_company,
+    'account_last4', right(c.account_number, 4),
+    'monthly_amount', c.monthly_amount,
+    'term_months', c.term_months,
+    'months_paid', least(c.term_months, floor(paid / c.monthly_amount)),
+    'remaining', greatest(0, c.term_months * c.monthly_amount - paid),
+    'payments', coalesce((
+      select jsonb_agg(jsonb_build_object('amount', p.amount, 'status', p.status,
+                                          'paid_at', p.paid_at, 'branch', p.branch_name)
+                       order by p.paid_at desc)
+        from public.payments p where p.customer_id = c.id and p.status <> 'Void'), '[]'::jsonb));
+end $$;
+
+-- ---------- Lists for the staff screens (follow the rules below) ----------
+
+create or replace view public.customer_list with (security_invoker = true) as
+select c.id, c.qr_token, c.name, c.nic, c.phone, c.finance_company, c.account_number,
+       c.monthly_amount, c.require_nic, c.created_at,
+       exists (select 1 from public.payments p
+                where p.customer_id = c.id and p.status = 'Paid'
+                  and date_trunc('month', p.paid_at at time zone 'Asia/Colombo')
+                    = date_trunc('month', now() at time zone 'Asia/Colombo')) as paid_this_month,
+       exists (select 1 from public.payments p
+                where p.customer_id = c.id and p.status = 'Pending') as has_pending,
+       c.term_months, c.paid_before, c.loan_status, c.closed_at, c.closed_by,
+       least(c.term_months, floor(t.paid / c.monthly_amount)) as months_paid,
+       greatest(0, c.term_months * c.monthly_amount - t.paid) as remaining,
+       c.branch_name
+  from public.customers c
+  cross join lateral (select c.paid_before * c.monthly_amount + coalesce(sum(p.amount), 0) as paid
+                        from public.payments p where p.customer_id = c.id and p.status = 'Paid') t;
+
+create or replace view public.payment_list with (security_invoker = true) as
+select p.id, p.customer_id, p.amount, p.branch_name, p.reference_no, p.staff_email, p.status,
+       p.paid_at, p.void_reason, c.name as customer_name, c.finance_company, c.qr_token, p.is_settlement
+  from public.payments p join public.customers c on c.id = p.customer_id;
+
+-- ---------- Row Level Security ----------
+
+alter table public.profiles  enable row level security;
+alter table public.customers enable row level security;
+alter table public.payments  enable row level security;
+
+drop policy if exists "read own or admin" on public.profiles;
+create policy "read own or admin" on public.profiles for select to authenticated
+  using (id = auth.uid() or public.is_admin());
+drop policy if exists "admin updates" on public.profiles;
+create policy "admin updates" on public.profiles for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists "staff read" on public.customers;
+create policy "staff read" on public.customers for select to authenticated using (public.is_staff());
+drop policy if exists "staff add" on public.customers;
+create policy "staff add" on public.customers for insert to authenticated with check (public.is_staff());
+drop policy if exists "admin edits" on public.customers;
+create policy "admin edits" on public.customers for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+
+drop policy if exists "staff read" on public.payments;
+create policy "staff read" on public.payments for select to authenticated using (public.is_staff());
+drop policy if exists "staff add" on public.payments;
+create policy "staff add" on public.payments for insert to authenticated with check (public.is_staff());
+alter table public.branches enable row level security;
+drop policy if exists "staff read" on public.branches;
+create policy "staff read" on public.branches for select to authenticated using (public.is_staff());
+drop policy if exists "admin adds" on public.branches;
+create policy "admin adds" on public.branches for insert to authenticated with check (public.is_admin());
+drop policy if exists "admin edits" on public.branches;
+create policy "admin edits" on public.branches for update to authenticated
+  using (public.is_admin()) with check (public.is_admin());
+-- No update or delete rule on payments: only complete_payment / void_payment can change one.
+
+revoke all on public.branches, public.profiles, public.customers, public.payments,
+              public.customer_list, public.payment_list from anon, authenticated;
+grant insert (name), update (active) on public.branches to authenticated;
+grant select on public.branches, public.profiles, public.customers, public.payments,
+                public.customer_list, public.payment_list to authenticated;
+grant update (full_name, role, assigned_branch, active) on public.profiles to authenticated;
+grant insert (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, term_months, paid_before, branch_name)
+  on public.customers to authenticated;
+grant update (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, qr_token, term_months, paid_before, branch_name)
+  on public.customers to authenticated;
+grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name) on public.payments to authenticated;
+
+revoke all on function public.is_staff(), public.is_admin(), public.passbook_new_user(),
+  public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
+  public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
+  public.complete_payment(uuid, text),
+  public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
+grant execute on function public.is_staff(), public.is_admin(),
+  public.complete_payment(uuid, text), public.void_payment(uuid, text),
+  public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
+grant execute on function public.get_passbook(text, text) to anon, authenticated;
+
+commit;
