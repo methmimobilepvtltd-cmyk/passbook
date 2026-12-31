@@ -180,6 +180,15 @@ alter table public.customers add column if not exists balance_on date; -- last m
 alter table public.payments drop constraint if exists payments_amount_check;
 alter table public.payments add constraint payments_amount_check check (amount >= 0 and amount + late_fee > 0);
 
+-- Names of the people who take payments. One login can be shared; the name is chosen in the app.
+create table if not exists public.staff_names (
+  name       text primary key check (btrim(name) <> '' and name = btrim(name) and length(name) <= 40),
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists staff_names_once on public.staff_names (lower(name));
+alter table public.payments add column if not exists staff_name text references public.staff_names(name);
+
 -- What was read from the bank receipt. "receipt" is the name of its small picture in Storage.
 alter table public.payments
   add column if not exists bank    text check (length(bank) <= 40),
@@ -346,6 +355,8 @@ begin
   new.branch_name  := coalesce(nullif(btrim(new.branch_name), ''), btrim(p.assigned_branch));
   if new.branch_name = '' then raise exception 'no_branch'; end if;
   if not exists (select 1 from public.branches where name = new.branch_name and active) then raise exception 'bad_branch'; end if;
+  new.staff_name   := nullif(btrim(coalesce(new.staff_name, current_setting('passbook.staff', true))), '');
+  if new.staff_name is not null and not exists (select 1 from public.staff_names where name = new.staff_name and active) then raise exception 'bad_staff'; end if;
   new.staff_id     := p.id;
   new.staff_email  := p.email;
   new.reference_no := nullif(btrim(new.reference_no), '');
@@ -442,6 +453,14 @@ begin
   update public.customers set loan_status = 'Settled', closed_at = now(),
          closed_by = (select email from public.profiles where id = auth.uid())
    where id = p_customer;
+end $$;
+
+-- The same, with the name of the person who took the money (read by passbook_stamp_payment).
+create or replace function public.settle_with_staff(p_customer uuid, p_payment uuid, p_amount numeric, p_reference text, p_branch text, p_staff text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform set_config('passbook.staff', coalesce(p_staff, ''), true);
+  perform public.settle_loan(p_customer, p_payment, p_amount, p_reference, p_branch);
 end $$;
 
 -- After an admin reopens a loan it no longer closes by itself.
@@ -577,7 +596,7 @@ select c.id, c.qr_token, c.name, c.nic, c.phone, c.finance_company, c.account_nu
 create or replace view public.payment_list with (security_invoker = true) as
 select p.id, p.customer_id, p.amount, p.branch_name, p.reference_no, p.staff_email, p.status,
        p.paid_at, p.void_reason, c.name as customer_name, c.finance_company, c.qr_token, p.is_settlement, p.late_fee,
-       p.bank, p.bank_at, p.receipt
+       p.bank, p.bank_at, p.receipt, p.staff_name
   from public.payments p join public.customers c on c.id = p.customer_id;
 
 -- ---------- Row Level Security ----------
@@ -626,6 +645,14 @@ create policy "admin adds" on public.branches for insert to authenticated with c
 drop policy if exists "admin edits" on public.branches;
 create policy "admin edits" on public.branches for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
+alter table public.staff_names enable row level security;
+drop policy if exists "staff read" on public.staff_names;
+create policy "staff read" on public.staff_names for select to authenticated using (public.is_staff());
+drop policy if exists "admin adds" on public.staff_names;
+create policy "admin adds" on public.staff_names for insert to authenticated with check (public.is_admin());
+drop policy if exists "admin edits" on public.staff_names;
+create policy "admin edits" on public.staff_names for update to authenticated using (public.is_admin()) with check (public.is_admin());
+
 alter table public.print_jobs enable row level security;
 drop policy if exists "staff read" on public.print_jobs;
 create policy "staff read" on public.print_jobs for select to authenticated using (public.is_staff());
@@ -633,10 +660,11 @@ drop policy if exists "staff add" on public.print_jobs;
 create policy "staff add" on public.print_jobs for insert to authenticated with check (public.is_staff());
 -- No update or delete rule on payments: only complete_payment / void_payment can change one.
 
-revoke all on public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
+revoke all on public.staff_names, public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
 grant insert (name), update (active, phone, address) on public.branches to authenticated;
 grant update (removed) on public.waiting_loans to authenticated;
+grant select, insert (name), update (active) on public.staff_names to authenticated;
 grant insert (id, payment_id, lang) on public.print_jobs to authenticated;
 grant select on public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
                 public.customer_list, public.payment_list to authenticated;
@@ -647,15 +675,15 @@ grant insert (name, nic, phone, finance_company, account_number, monthly_amount,
 grant update (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, qr_token, term_months, paid_before, branch_name,
   first_due, device_model, finance_amount, down_payment, service_charge, imei, opening_balance)
   on public.customers to authenticated;
-grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt) on public.payments to authenticated;
+grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt, staff_name) on public.payments to authenticated;
 
-revoke all on function public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
