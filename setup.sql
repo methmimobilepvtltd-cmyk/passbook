@@ -153,6 +153,7 @@ insert into public.branches (name)
 alter table public.customers add column if not exists branch_name text references public.branches(name);
 -- One or two phone numbers, shown on bills and on the customer page.
 alter table public.branches add column if not exists phone text check (phone ~ '^0[0-9]{9}( / 0[0-9]{9})?$');
+alter table public.branches add column if not exists address text check (btrim(address) <> '' and length(address) <= 80);
 
 -- ---------- Due dates, finance details and late charges ----------
 
@@ -474,7 +475,7 @@ begin
     'device_model', c.device_model,
     'branch', c.branch_name,
     'contacts', coalesce((
-      select jsonb_agg(jsonb_build_object('name', b.name, 'phone', b.phone) order by b.name is distinct from c.branch_name, b.created_at, b.name)
+      select jsonb_agg(jsonb_build_object('name', b.name, 'address', b.address, 'phone', b.phone) order by b.name is distinct from c.branch_name, b.created_at, b.name)
         from public.branches b where b.active and b.phone is not null), '[]'::jsonb),
     'months_paid', greatest(0, least(c.term_months, floor(paid / c.monthly_amount))),
     'balance_on', c.balance_on,
@@ -575,7 +576,7 @@ create policy "admin edits" on public.branches for update to authenticated
 
 revoke all on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
-grant insert (name), update (active, phone) on public.branches to authenticated;
+grant insert (name), update (active, phone, address) on public.branches to authenticated;
 grant update (removed) on public.waiting_loans to authenticated;
 grant select on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
                 public.customer_list, public.payment_list to authenticated;
