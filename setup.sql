@@ -151,6 +151,8 @@ insert into public.branches (name) values ('Mutur'), ('Periyapalam'), ('Serunuwa
 insert into public.branches (name)
   select distinct btrim(assigned_branch) from public.profiles where btrim(assigned_branch) <> '' on conflict do nothing;
 alter table public.customers add column if not exists branch_name text references public.branches(name);
+-- One or two phone numbers, shown on bills and on the customer page.
+alter table public.branches add column if not exists phone text check (phone ~ '^0[0-9]{9}( / 0[0-9]{9})?$');
 
 -- ---------- Due dates, finance details and late charges ----------
 
@@ -470,6 +472,10 @@ begin
     'term_months', c.term_months,
     'first_due', c.first_due,
     'device_model', c.device_model,
+    'branch', c.branch_name,
+    'contacts', coalesce((
+      select jsonb_agg(jsonb_build_object('name', b.name, 'phone', b.phone) order by b.name is distinct from c.branch_name, b.created_at, b.name)
+        from public.branches b where b.active and b.phone is not null), '[]'::jsonb),
     'months_paid', greatest(0, least(c.term_months, floor(paid / c.monthly_amount))),
     'balance_on', c.balance_on,
     'remaining', greatest(0, c.term_months * c.monthly_amount - paid),
@@ -481,7 +487,8 @@ begin
         from public.charges h where h.customer_id = c.id and not h.voided), '[]'::jsonb),
     'payments', coalesce((
       select jsonb_agg(jsonb_build_object('amount', p.amount, 'late_fee', p.late_fee, 'status', p.status,
-                                          'paid_at', p.paid_at, 'branch', p.branch_name)
+                                          'paid_at', p.paid_at, 'branch', p.branch_name,
+                                          'reference_no', case when p.reference_no like 'WorkHub24 %' then null else p.reference_no end)
                        order by p.paid_at desc)
         from public.payments p where p.customer_id = c.id and p.status <> 'Void'), '[]'::jsonb));
 end $$;
@@ -568,7 +575,7 @@ create policy "admin edits" on public.branches for update to authenticated
 
 revoke all on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
-grant insert (name), update (active) on public.branches to authenticated;
+grant insert (name), update (active, phone) on public.branches to authenticated;
 grant update (removed) on public.waiting_loans to authenticated;
 grant select on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
                 public.customer_list, public.payment_list to authenticated;
