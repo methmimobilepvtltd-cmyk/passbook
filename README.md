@@ -96,8 +96,3 @@ Supabase **Project Settings > API Keys** වලින් Project URL එකය�
 - `lib/` holds the receipt reader (Mozilla pdf.js 4.10.38 and Tesseract.js 7, both Apache-2.0). It runs on the phone or PC itself and loads only when a receipt is read.
 - Receipt pictures are kept in the private Supabase Storage bucket `receipts`, about 10 KB each. `setup.sql` creates it.
 - Android: install the app, then use Share in the bank app and pick Methmi Pay.
-
-## Bill printer on the shop PC
-
-Open `#/printer` on the PC with the thermal printer (Payments, Bill printer), choose the branch and press Start. Payments saved on phones for that branch print there.
-`Bill Printer.bat` (in the shop's own folder, not in this repository) opens that page in its own Chrome window that prints without asking, to the Windows default printer.

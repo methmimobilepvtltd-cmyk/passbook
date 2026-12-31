@@ -508,45 +508,6 @@ begin
         from public.payments p where p.customer_id = c.id and p.status <> 'Void'), '[]'::jsonb));
 end $$;
 
--- ---------- Bills waiting for a shop PC ----------
--- A phone adds a row; the PC of that payment's branch takes it, prints it and marks it done.
-
-create table if not exists public.print_jobs (
-  id         uuid primary key default gen_random_uuid(),
-  payment_id uuid not null references public.payments(id) on delete cascade,
-  lang       text not null default 'en' check (lang in ('en','si','ta')),
-  created_by uuid default auth.uid(),
-  created_at timestamptz not null default now(),
-  claimed_at timestamptz,
-  printed_at timestamptz
-);
-create index if not exists print_jobs_waiting on public.print_jobs (created_at) where printed_at is null;
-create index if not exists print_jobs_payment on public.print_jobs (payment_id);
-
-create or replace function public.claim_print(p_branch text) returns jsonb
-language plpgsql security definer set search_path = '' as $$
-declare j public.print_jobs;
-begin
-  if not public.is_staff() then raise exception 'not_staff'; end if;
-  update public.print_jobs set claimed_at = now()
-   where id = (select q.id from public.print_jobs q join public.payments p on p.id = q.payment_id
-                where q.printed_at is null and p.status = 'Paid' and p.branch_name = p_branch
-                  and q.created_at > now() - interval '12 hours'
-                  and (q.claimed_at is null or q.claimed_at < now() - interval '10 minutes')
-                order by q.created_at limit 1 for update of q skip locked)
-  returning * into j;
-  if j.id is null then return null; end if;
-  return jsonb_build_object('id', j.id, 'payment_id', j.payment_id, 'lang', j.lang);
-end $$;
-
-create or replace function public.print_done(p_id uuid) returns void
-language plpgsql security definer set search_path = '' as $$
-begin
-  if not public.is_staff() then raise exception 'not_staff'; end if;
-  update public.print_jobs set printed_at = now() where id = p_id and printed_at is null;
-  delete from public.print_jobs where created_at < now() - interval '7 days';
-end $$;
-
 -- ---------- Lists for the staff screens (follow the rules below) ----------
 
 create or replace view public.customer_list with (security_invoker = true) as
@@ -626,19 +587,13 @@ create policy "admin adds" on public.branches for insert to authenticated with c
 drop policy if exists "admin edits" on public.branches;
 create policy "admin edits" on public.branches for update to authenticated
   using (public.is_admin()) with check (public.is_admin());
-alter table public.print_jobs enable row level security;
-drop policy if exists "staff read" on public.print_jobs;
-create policy "staff read" on public.print_jobs for select to authenticated using (public.is_staff());
-drop policy if exists "staff add" on public.print_jobs;
-create policy "staff add" on public.print_jobs for insert to authenticated with check (public.is_staff());
 -- No update or delete rule on payments: only complete_payment / void_payment can change one.
 
-revoke all on public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
+revoke all on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
 grant insert (name), update (active, phone, address) on public.branches to authenticated;
 grant update (removed) on public.waiting_loans to authenticated;
-grant insert (id, payment_id, lang) on public.print_jobs to authenticated;
-grant select on public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
+grant select on public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
                 public.customer_list, public.payment_list to authenticated;
 grant update (full_name, role, assigned_branch, active) on public.profiles to authenticated;
 grant insert (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, term_months, paid_before, branch_name,
@@ -649,13 +604,13 @@ grant update (name, nic, phone, finance_company, account_number, monthly_amount,
   on public.customers to authenticated;
 grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt) on public.payments to authenticated;
 
-revoke all on function public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
