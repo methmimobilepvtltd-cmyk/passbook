@@ -324,6 +324,7 @@ begin
     on conflict (ref_no) do update set app_status = excluded.app_status,
        phone = coalesce(excluded.phone, w.phone), finance_amount = coalesce(excluded.finance_amount, w.finance_amount),
        down_payment = coalesce(excluded.down_payment, w.down_payment), device_model = coalesce(excluded.device_model, w.device_model)
+     where not w.removed
     returning (xmax = 0) as fresh)
   select count(*) filter (where fresh), count(*) filter (where not fresh) into a, b from x;
   return jsonb_build_object('added', a, 'updated', b);
@@ -472,6 +473,118 @@ begin
    where id = p_customer and loan_status <> 'Active';
 end $$;
 
+-- ---------- Admin PIN (asked before something is removed) ----------
+
+create table if not exists public.app_secrets (
+  id           boolean primary key default true check (id),
+  salt         text not null default replace(gen_random_uuid()::text, '-', ''),
+  pin_hash     text,
+  fails        int not null default 0,
+  locked_until timestamptz
+);
+create or replace function public.passbook_check_pin(p_pin text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare s public.app_secrets;
+begin
+  select * into s from public.app_secrets for update;
+  if s.pin_hash is null then return 'no_pin'; end if;
+  if s.locked_until > now() then return 'locked'; end if;
+  if s.pin_hash = encode(sha256(convert_to(s.salt || coalesce(p_pin, ''), 'UTF8')), 'hex') then
+    update public.app_secrets set fails = 0, locked_until = null;
+    return 'ok';
+  end if;
+  update public.app_secrets set fails = case when s.fails >= 4 then 0 else s.fails + 1 end,
+         locked_until = case when s.fails >= 4 then now() + interval '15 minutes' end;
+  return 'wrong';
+end $$;
+create or replace function public.set_pin(p_old text, p_new text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare r text;
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  if p_new !~ '^[0-9]{4,8}$' then raise exception 'bad_pin'; end if;
+  insert into public.app_secrets (id) values (true) on conflict do nothing;
+  r := public.passbook_check_pin(p_old);
+  if r not in ('ok', 'no_pin') then return r; end if;
+  update public.app_secrets set pin_hash = encode(sha256(convert_to(salt || p_new, 'UTF8')), 'hex'), fails = 0, locked_until = null;
+  return 'ok';
+end $$;
+create or replace function public.remove_waiting(p_id uuid, p_pin text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare r text;
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  r := public.passbook_check_pin(p_pin);
+  if r = 'ok' then update public.waiting_loans set removed = true where id = p_id; end if;
+  return r;
+end $$;
+
+-- ---------- Finished loans leave the database ----------
+-- 35 days after a loan closes everything about it is deleted. Until then an admin can reopen it.
+-- Only the QR code itself is kept, so an old sticker still answers "this loan is finished".
+
+create table if not exists public.finished_qr (token text primary key, finished_on date not null default current_date);
+create table if not exists public.receipt_trash (id uuid primary key);
+
+create or replace function public.passbook_wipe(p_customer uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+declare c public.customers;
+begin
+  select * into c from public.customers where id = p_customer for update;
+  if not found or c.loan_status = 'Active' then raise exception 'loan_active'; end if;
+  insert into public.finished_qr (token, finished_on) values (c.qr_token, c.closed_at::date) on conflict do nothing;
+  insert into public.receipt_trash select receipt from public.payments where customer_id = c.id and receipt is not null on conflict do nothing;
+  delete from public.charges where customer_id = c.id;
+  delete from public.balance_log where customer_id = c.id;
+  delete from public.payments where customer_id = c.id;
+  delete from public.customers where id = c.id;
+  -- The imported row keeps only its loan reference, so importing the same file again cannot bring it back.
+  update public.waiting_loans set removed = true, name = '-', nic = '-', phone = null, imei = null, device_model = null,
+         finance_amount = null, down_payment = null where id = c.waiting_id or imei = c.imei;
+end $$;
+create or replace function public.purge_finished() returns int
+language plpgsql security definer set search_path = '' as $$
+declare r record; n int := 0;
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  for r in select id from public.customers where loan_status <> 'Active' and closed_at < now() - interval '35 days' order by closed_at limit 200 loop
+    perform public.passbook_wipe(r.id); n := n + 1;
+  end loop;
+  return n;
+end $$;
+create or replace function public.delete_finished(p_customer uuid, p_pin text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare r text;
+begin
+  if not public.is_admin() then raise exception 'not_admin'; end if;
+  r := public.passbook_check_pin(p_pin);
+  if r = 'ok' then perform public.passbook_wipe(p_customer); end if;
+  return r;
+end $$;
+create or replace function public.trash_done(p_ids uuid[]) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  delete from public.receipt_trash where id = any(p_ids);
+end $$;
+
+-- ---------- iPhone: a Shortcut sends receipts with a key that belongs to one phone ----------
+
+create table if not exists public.share_keys (
+  hash       text primary key,
+  created_by uuid not null,
+  created_at timestamptz not null default now()
+);
+create or replace function public.new_share_key(p_old text default null) returns text
+language plpgsql security definer set search_path = '' as $$
+declare k text := replace(gen_random_uuid()::text, '-', '');
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  delete from public.share_keys where hash = encode(sha256(convert_to(p_old, 'UTF8')), 'hex');
+  insert into public.share_keys (hash, created_by) values (encode(sha256(convert_to(k, 'UTF8')), 'hex'), auth.uid());
+  return k;
+end $$;
+
 -- The ONLY thing a customer (not logged in) can call. It needs the exact code
 -- from the QR and never returns the NIC, phone or full account number.
 -- Once the loan is finished the QR shows no details at all.
@@ -480,7 +593,7 @@ language plpgsql security definer set search_path = '' as $$
 declare c public.customers; paid numeric;
 begin
   select * into c from public.customers where qr_token = p_token for update;
-  if not found then return jsonb_build_object('status', 'not_found'); end if;
+  if not found then return jsonb_build_object('status', case when exists (select 1 from public.finished_qr where token = p_token) then 'closed' else 'not_found' end); end if;
   if c.loan_status <> 'Active' then return jsonb_build_object('status', 'closed'); end if;
 
   -- Every customer must type the last 4 digits of the NIC.
@@ -663,7 +776,17 @@ create policy "staff add" on public.print_jobs for insert to authenticated with 
 revoke all on public.staff_names, public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
               public.customer_list, public.payment_list from anon, authenticated;
 grant insert (name), update (active, phone, address) on public.branches to authenticated;
-grant update (removed) on public.waiting_loans to authenticated;
+alter table public.app_secrets enable row level security;
+alter table public.finished_qr enable row level security;
+alter table public.share_keys enable row level security;
+alter table public.receipt_trash enable row level security;
+drop policy if exists "staff read" on public.receipt_trash;
+create policy "staff read" on public.receipt_trash for select to authenticated using (public.is_staff());
+revoke all on public.app_secrets, public.finished_qr, public.share_keys, public.receipt_trash from anon, authenticated;
+grant select on public.receipt_trash to authenticated;
+do $$ begin
+  if exists (select 1 from pg_roles where rolname = 'service_role') then grant select on public.share_keys to service_role; end if;
+end $$;
 grant select, insert (name), update (active) on public.staff_names to authenticated;
 grant insert (id, payment_id, lang) on public.print_jobs to authenticated;
 grant select on public.print_jobs, public.waiting_loans, public.waiting_list, public.balance_log, public.charges, public.branches, public.profiles, public.customers, public.payments,
@@ -677,20 +800,20 @@ grant update (name, nic, phone, finance_company, account_number, monthly_amount,
   on public.customers to authenticated;
 grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt, staff_name) on public.payments to authenticated;
 
-revoke all on function public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.passbook_check_pin(text), public.set_pin(text, text), public.remove_waiting(uuid, text), public.passbook_wipe(uuid), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.set_pin(text, text), public.remove_waiting(uuid, text), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
 grant execute on function public.get_passbook(text, text) to anon, authenticated;
 
 -- ---------- Receipt pictures (private; about 10 KB each) ----------
--- Staff can add and look. Nobody can change or remove one from the app.
+-- Staff can add and look. One can be removed only after its loan was deleted.
 
 do $$ begin
   if to_regclass('storage.objects') is not null then
@@ -703,6 +826,14 @@ do $$ begin
     drop policy if exists "passbook staff see receipts" on storage.objects;
     create policy "passbook staff see receipts" on storage.objects for select to authenticated
       using (bucket_id = 'receipts' and public.is_staff());
+    drop policy if exists "passbook clear deleted receipts" on storage.objects;
+    create policy "passbook clear deleted receipts" on storage.objects for delete to authenticated
+      using (bucket_id = 'receipts' and public.is_staff() and exists (select 1 from public.receipt_trash r where r.id::text = name));
+    insert into storage.buckets (id, name, public, file_size_limit) values ('inbox', 'inbox', false, 8388608) on conflict (id) do update set public = false;
+    drop policy if exists "passbook staff open inbox" on storage.objects;
+    create policy "passbook staff open inbox" on storage.objects for select to authenticated using (bucket_id = 'inbox' and public.is_staff());
+    drop policy if exists "passbook staff empty inbox" on storage.objects;
+    create policy "passbook staff empty inbox" on storage.objects for delete to authenticated using (bucket_id = 'inbox' and public.is_staff());
   end if;
 end $$;
 
