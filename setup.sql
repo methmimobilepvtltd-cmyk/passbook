@@ -180,6 +180,20 @@ alter table public.customers add column if not exists balance_on date; -- last m
 alter table public.payments drop constraint if exists payments_amount_check;
 alter table public.payments add constraint payments_amount_check check (amount >= 0 and amount + late_fee > 0);
 
+-- What was read from the bank receipt. "receipt" is the name of its small picture in Storage.
+alter table public.payments
+  add column if not exists bank    text check (length(bank) <= 40),
+  add column if not exists bank_at timestamptz,
+  add column if not exists receipt uuid;
+
+-- Money taken earlier (Pending) and now sent to the finance company, proved by its receipt.
+create or replace function public.complete_with_receipt(p_id uuid, p_reference text, p_bank text, p_bank_at timestamptz, p_receipt uuid) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform public.complete_payment(p_id, p_reference);
+  update public.payments set bank = left(nullif(btrim(p_bank), ''), 40), bank_at = p_bank_at, receipt = coalesce(p_receipt, receipt) where id = p_id;
+end $$;
+
 create table if not exists public.charges (
   id          uuid primary key default gen_random_uuid(),
   customer_id uuid not null references public.customers(id) on delete restrict,
@@ -523,7 +537,8 @@ select c.id, c.qr_token, c.name, c.nic, c.phone, c.finance_company, c.account_nu
 
 create or replace view public.payment_list with (security_invoker = true) as
 select p.id, p.customer_id, p.amount, p.branch_name, p.reference_no, p.staff_email, p.status,
-       p.paid_at, p.void_reason, c.name as customer_name, c.finance_company, c.qr_token, p.is_settlement, p.late_fee
+       p.paid_at, p.void_reason, c.name as customer_name, c.finance_company, c.qr_token, p.is_settlement, p.late_fee,
+       p.bank, p.bank_at, p.receipt
   from public.payments p join public.customers c on c.id = p.customer_id;
 
 -- ---------- Row Level Security ----------
@@ -587,18 +602,35 @@ grant insert (name, nic, phone, finance_company, account_number, monthly_amount,
 grant update (name, nic, phone, finance_company, account_number, monthly_amount, require_nic, qr_token, term_months, paid_before, branch_name,
   first_due, device_model, finance_amount, down_payment, service_charge, imei, opening_balance)
   on public.customers to authenticated;
-grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee) on public.payments to authenticated;
+grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt) on public.payments to authenticated;
 
 revoke all on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
-  public.complete_payment(uuid, text),
+  public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
 grant execute on function public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
-  public.complete_payment(uuid, text), public.void_payment(uuid, text),
+  public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
 grant execute on function public.get_passbook(text, text) to anon, authenticated;
+
+-- ---------- Receipt pictures (private; about 10 KB each) ----------
+-- Staff can add and look. Nobody can change or remove one from the app.
+
+do $$ begin
+  if to_regclass('storage.objects') is not null then
+    insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+      values ('receipts', 'receipts', false, 102400, array['image/webp', 'image/jpeg'])
+      on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+    drop policy if exists "passbook staff add receipts" on storage.objects;
+    create policy "passbook staff add receipts" on storage.objects for insert to authenticated
+      with check (bucket_id = 'receipts' and public.is_staff() and name ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$');
+    drop policy if exists "passbook staff see receipts" on storage.objects;
+    create policy "passbook staff see receipts" on storage.objects for select to authenticated
+      using (bucket_id = 'receipts' and public.is_staff());
+  end if;
+end $$;
 
 commit;

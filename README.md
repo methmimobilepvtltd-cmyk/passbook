@@ -90,3 +90,9 @@ Supabase **Project Settings > API Keys** වලින් Project URL එකය�
 - වැරදි ගෙවීමක් මකන්න බැහැ. ඇඩ්මින්ට හේතුවක් දාලා "Cancel payment" කරන්න පුළුවන්; සටහන ඉතුරු වෙනවා.
 - ස්ටිකර් එකක් නැති වුණොත් ඇඩ්මින්ට "Replace QR" ඔබන්න පුළුවන්. පරණ එක එවෙලේම නවතිනවා.
 - `index.html` අලුත් කළොත් `config.js` සහ database එක වෙනස් වෙන්නේ නැහැ.
+
+## Bank receipts
+
+- `lib/` holds the receipt reader (Mozilla pdf.js 4.10.38 and Tesseract.js 7, both Apache-2.0). It runs on the phone or PC itself and loads only when a receipt is read.
+- Receipt pictures are kept in the private Supabase Storage bucket `receipts`, about 10 KB each. `setup.sql` creates it.
+- Android: install the app, then use Share in the bank app and pick Methmi Pay.
