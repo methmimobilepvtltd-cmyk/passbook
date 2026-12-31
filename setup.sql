@@ -640,6 +640,19 @@ begin
         from public.payments p where p.customer_id = c.id and p.status <> 'Void'), '[]'::jsonb));
 end $$;
 
+create index if not exists customers_newest_idx on public.customers (created_at desc, id);
+create index if not exists charges_payment_idx on public.charges (payment_id);
+create index if not exists balance_log_customer_idx on public.balance_log (customer_id);
+
+-- Totals for the Payments screen. No date = everything still waiting.
+create or replace function public.payment_totals(p_from timestamptz default null) returns table (branch_name text, staff_name text, total numeric)
+language sql stable set search_path = '' as $$
+  select p.branch_name, p.staff_name, sum(p.amount + p.late_fee) from public.payments p
+   where p.status = case when p_from is null then 'Pending' else 'Paid' end
+     and (p_from is null or p.paid_at >= p_from) and coalesce(p.reference_no, '') not like 'WorkHub24 %'
+   group by 1, 2
+$$;
+
 -- ---------- Bills waiting for a shop PC ----------
 -- A phone adds a row; the PC of that payment's branch takes it, prints it and marks it done.
 
@@ -800,13 +813,13 @@ grant update (name, nic, phone, finance_company, account_number, monthly_amount,
   on public.customers to authenticated;
 grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt, staff_name) on public.payments to authenticated;
 
-revoke all on function public.passbook_check_pin(text), public.set_pin(text, text), public.remove_waiting(uuid, text), public.passbook_wipe(uuid), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.payment_totals(timestamptz), public.passbook_check_pin(text), public.set_pin(text, text), public.remove_waiting(uuid, text), public.passbook_wipe(uuid), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.set_pin(text, text), public.remove_waiting(uuid, text), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.payment_totals(timestamptz), public.set_pin(text, text), public.remove_waiting(uuid, text), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
