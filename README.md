@@ -94,7 +94,7 @@ Supabase **Project Settings > API Keys** වලින් Project URL එකය�
 ## Bank receipts
 
 - `lib/` holds the receipt reader (Mozilla pdf.js 4.10.38 and Tesseract.js 7, both Apache-2.0). It runs on the phone or PC itself and loads only when a receipt is read.
-- Receipt pictures are kept in the private Supabase Storage bucket `receipts`, about 10 KB each. `setup.sql` creates it.
+- Receipt pictures and loan screenshots are not stored. They are read on the device and dropped. (The old private bucket `receipts` stays empty.)
 - Android: install the app, then use Share in the bank app and pick Methmi Pay.
 
 ## Bill printer on the shop PC
