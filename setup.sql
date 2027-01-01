@@ -304,9 +304,41 @@ create table if not exists public.waiting_loans (
 );
 alter table public.customers add column if not exists waiting_id uuid unique references public.waiting_loans(id);
 
+-- A QR for every imported loan, before its details are added
+alter table public.waiting_loans add column if not exists qr_token text not null default replace(gen_random_uuid()::text, '-', '');
+alter table public.waiting_loans add column if not exists qr_printed_on date;
+alter table public.waiting_loans add column if not exists nic_fails int not null default 0;
+alter table public.waiting_loans add column if not exists nic_locked_until timestamptz;
+create unique index if not exists waiting_loans_qr_key on public.waiting_loans (qr_token);
+
 create or replace view public.waiting_list with (security_invoker = true) as
 select w.* from public.waiting_loans w
  where not w.removed and not exists (select 1 from public.customers c where c.waiting_id = w.id or c.imei = w.imei);
+
+-- The customer keeps the QR that the imported loan already had, so a printed sticker goes on working.
+create or replace function public.passbook_keep_qr() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare k text;
+begin
+  if new.waiting_id is null and new.imei is not null and new.finance_company = 'Fintrex' then
+    select w.id into new.waiting_id from public.waiting_loans w
+     where w.imei = new.imei and not w.removed and not exists (select 1 from public.customers c where c.waiting_id = w.id or c.imei = w.imei)
+     order by w.applied_on desc nulls last limit 1;
+  end if;
+  if new.waiting_id is not null then
+    select w.qr_token into k from public.waiting_loans w where w.id = new.waiting_id;
+    if k is not null and not exists (select 1 from public.customers c where c.qr_token = k) then new.qr_token := k; end if;
+  end if;
+  return new;
+end $$;
+create or replace trigger passbook_keep_qr before insert on public.customers for each row execute function public.passbook_keep_qr();
+
+create or replace function public.qr_printed(p_ids uuid[]) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.is_staff() then raise exception 'not_staff'; end if;
+  update public.waiting_loans set qr_printed_on = (now() at time zone 'Asia/Colombo')::date where id = any(p_ids);
+end $$;
 
 -- Takes the rows of a WorkHub24 export. Doing it again only refreshes the status and missing details.
 create or replace function public.import_waiting(p_rows jsonb) returns jsonb
@@ -590,10 +622,27 @@ end $$;
 -- Once the loan is finished the QR shows no details at all.
 create or replace function public.get_passbook(p_token text, p_nic4 text default null) returns jsonb
 language plpgsql security definer set search_path = '' as $$
-declare c public.customers; paid numeric;
+declare c public.customers; w public.waiting_loans; paid numeric;
 begin
   select * into c from public.customers where qr_token = p_token for update;
-  if not found then return jsonb_build_object('status', case when exists (select 1 from public.finished_qr where token = p_token) then 'closed' else 'not_found' end); end if;
+  if not found then
+    if exists (select 1 from public.finished_qr where token = p_token) then return jsonb_build_object('status', 'closed'); end if;
+    -- A sticker printed before the shop added the details: says so, after the same NIC check.
+    select * into w from public.waiting_loans where qr_token = p_token and not removed
+       and not exists (select 1 from public.customers x where x.waiting_id = waiting_loans.id) for update;
+    if not found then return jsonb_build_object('status', 'not_found'); end if;
+    if w.nic_locked_until > now() then return jsonb_build_object('status', 'locked'); end if;
+    if p_nic4 is null then return jsonb_build_object('status', 'nic_required'); end if;
+    if p_nic4 <> right(regexp_replace(w.nic, '[^0-9]', '', 'g'), 4) then
+      update public.waiting_loans set nic_locked_until = case when w.nic_fails >= 4 then now() + interval '15 minutes' end,
+             nic_fails = case when w.nic_fails >= 4 then 0 else w.nic_fails + 1 end where id = w.id;
+      return jsonb_build_object('status', 'nic_wrong');
+    end if;
+    if w.nic_fails > 0 then update public.waiting_loans set nic_fails = 0 where id = w.id; end if;
+    return jsonb_build_object('status', 'preparing', 'name', w.name, 'finance_company', w.finance_company, 'device_model', w.device_model,
+      'contacts', coalesce((select jsonb_agg(jsonb_build_object('name', b.name, 'address', b.address, 'phone', b.phone) order by b.created_at, b.name)
+        from public.branches b where b.active and b.phone is not null), '[]'::jsonb));
+  end if;
   if c.loan_status <> 'Active' then return jsonb_build_object('status', 'closed'); end if;
 
   -- Every customer must type the last 4 digits of the NIC.
@@ -813,13 +862,13 @@ grant update (name, nic, phone, finance_company, account_number, monthly_amount,
   on public.customers to authenticated;
 grant insert (id, customer_id, amount, reference_no, status, paid_at, branch_name, late_fee, bank, bank_at, receipt, staff_name) on public.payments to authenticated;
 
-revoke all on function public.payment_totals(timestamptz), public.passbook_check_pin(text), public.set_pin(text, text), public.remove_waiting(uuid, text), public.passbook_wipe(uuid), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+revoke all on function public.qr_printed(uuid[]), public.passbook_keep_qr(), public.payment_totals(timestamptz), public.passbook_check_pin(text), public.set_pin(text, text), public.remove_waiting(uuid, text), public.passbook_wipe(uuid), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.passbook_penalty(uuid), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(), public.passbook_new_user(),
   public.passbook_stamp_payment(), public.passbook_check_loan(uuid), public.passbook_after_payment(),
   public.passbook_after_customer(), public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid),
   public.void_payment(uuid, text), public.get_passbook(text, text) from public, anon, authenticated;
-grant execute on function public.payment_totals(timestamptz), public.set_pin(text, text), public.remove_waiting(uuid, text), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
+grant execute on function public.qr_printed(uuid[]), public.payment_totals(timestamptz), public.set_pin(text, text), public.remove_waiting(uuid, text), public.purge_finished(), public.delete_finished(uuid, text), public.trash_done(uuid[]), public.new_share_key(text), public.settle_with_staff(uuid, uuid, numeric, text, text, text), public.claim_print(text), public.print_done(uuid), public.import_waiting(jsonb), public.set_account(uuid, text), public.set_balance(uuid, numeric), public.add_charge(uuid, uuid, numeric, text), public.void_charge(uuid),
   public.set_settlement(uuid, numeric), public.is_staff(), public.is_admin(),
   public.complete_payment(uuid, text), public.complete_with_receipt(uuid, text, text, timestamptz, uuid), public.void_payment(uuid, text),
   public.settle_loan(uuid, uuid, numeric, text, text), public.reopen_loan(uuid) to authenticated;
