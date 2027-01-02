@@ -101,3 +101,10 @@ Supabase **Project Settings > API Keys** වලින් Project URL එකය�
 
 Open `#/printer` on the PC with the thermal printer (Payments, Bill printer), choose the branch and press Start. Payments saved on phones for that branch print there.
 `Bill Printer.bat` (in the shop's own folder, not in this repository) opens that page in its own Chrome window that prints without asking, to the Windows default printer.
+
+## NIC in English
+
+The NIC page reads the front and back of an identity card and writes the name and address in English letters, to copy into another system. Nothing is stored.
+
+- "Read the card" works on the device itself with the Sinhala and Tamil files of Tesseract in `lib/` (Apache-2.0). It reads printed cards, not handwriting.
+- "Read handwriting" sends the two photos to Claude through the Edge Function `supabase/functions/nic-read`. Deploy it with JWT checking off (it checks the staff login itself) and add the secret `ANTHROPIC_API_KEY` in Supabase, Edge Functions, Secrets. Until then the app says that this part is not set up.
